@@ -101,7 +101,7 @@ async function summarizeCompat(
   if (!cfg.apiKey) {
     throw new SummaryError("NOT_CONFIGURED", `${cfg.keyVar} is not set`);
   }
-  const client = new OpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL, timeout: 90_000 });
+  const client = new OpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL, timeout: 45_000, maxRetries: 0 });
   const format = `Ответ строго в JSON без пояснений: {"summary": ["предложение", ...], "tasks": [{"title": "...", "owner": "имя или null", "due": "срок или null"}]}`;
   try {
     const completion = await client.chat.completions.create({
@@ -132,9 +132,18 @@ async function summarizeCompat(
 export async function summarize(transcript: string): Promise<MeetingSummary> {
   if (process.env.MOCK_LLM === "1") return mockSummary(transcript);
   const provider = pickProvider();
-  return provider === "anthropic"
-    ? summarizeWithClaude(transcript)
-    : summarizeCompat(transcript, provider);
+  if (provider === "anthropic") return summarizeWithClaude(transcript);
+  if (provider === "deepseek") return summarizeCompat(transcript, provider);
+  // The free OpenRouter router sometimes lands on a model that fails or returns
+  // broken JSON; one more try usually gets a working model.
+  try {
+    return await summarizeCompat(transcript, provider);
+  } catch (err) {
+    if (err instanceof SummaryError && (err.code === "MODEL_ERROR" || err.code === "BAD_OUTPUT")) {
+      return summarizeCompat(transcript, provider);
+    }
+    throw err;
+  }
 }
 
 /** Offline mode for local UI work and tests (MOCK_LLM=1). Not used in production. */
