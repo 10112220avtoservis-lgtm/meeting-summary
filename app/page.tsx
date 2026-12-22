@@ -257,7 +257,7 @@ function Result({
                   <span className={t.owner ? "chip" : "chip chip-empty"}>
                     {t.owner ?? "Ответственный не назван"}
                   </span>
-                  {t.due && <span className="chip chip-due">до {t.due}</span>}
+                  {t.due && <span className="chip chip-due">{formatDue(t.due)}</span>}
                 </div>
               </div>
             </li>
@@ -266,4 +266,9 @@ function Result({
       )}
     </div>
   );
+}
+
+function formatDue(due: string): string {
+  const d = due.trim();
+  return /^(до|к|в|на|по|с)\s/i.test(d) ? d : `до ${d}`;
 }
