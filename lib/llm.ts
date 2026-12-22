@@ -3,6 +3,7 @@ import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import OpenAI from "openai";
 import { SummarySchema, type ApiErrorCode, type MeetingSummary } from "./schema.ts";
 import { SYSTEM_PROMPT } from "./prompt.ts";
+import { extractJson } from "./json.ts";
 
 /** An error the API route turns into a clear message for the user. */
 export class SummaryError extends Error {
@@ -14,13 +15,14 @@ export class SummaryError extends Error {
   }
 }
 
-type Provider = "anthropic" | "deepseek";
+type Provider = "anthropic" | "deepseek" | "openrouter";
 
 function pickProvider(): Provider {
   const p = (process.env.LLM_PROVIDER ?? "").toLowerCase();
-  if (p === "anthropic" || p === "deepseek") return p;
+  if (p === "anthropic" || p === "deepseek" || p === "openrouter") return p;
   if (process.env.ANTHROPIC_API_KEY) return "anthropic";
   if (process.env.DEEPSEEK_API_KEY) return "deepseek";
+  if (process.env.OPENROUTER_API_KEY) return "openrouter";
   throw new SummaryError("NOT_CONFIGURED", "No LLM API key configured");
 }
 
@@ -61,20 +63,49 @@ async function summarizeWithClaude(transcript: string): Promise<MeetingSummary> 
   }
 }
 
-/** DeepSeek via its OpenAI-compatible API in JSON mode, validated with Zod. */
-async function summarizeWithDeepSeek(transcript: string): Promise<MeetingSummary> {
-  if (!process.env.DEEPSEEK_API_KEY) {
-    throw new SummaryError("NOT_CONFIGURED", "DEEPSEEK_API_KEY is not set");
+/** Settings for an OpenAI-compatible provider (DeepSeek, OpenRouter). */
+type CompatConfig = {
+  name: string;
+  apiKey: string | undefined;
+  keyVar: string;
+  baseURL: string;
+  model: string;
+};
+
+function compatConfig(provider: "deepseek" | "openrouter"): CompatConfig {
+  if (provider === "deepseek") {
+    return {
+      name: "DeepSeek",
+      apiKey: process.env.DEEPSEEK_API_KEY,
+      keyVar: "DEEPSEEK_API_KEY",
+      baseURL: "https://api.deepseek.com",
+      model: process.env.DEEPSEEK_MODEL || "deepseek-chat",
+    };
   }
-  const client = new OpenAI({
-    apiKey: process.env.DEEPSEEK_API_KEY,
-    baseURL: "https://api.deepseek.com",
-    timeout: 90_000,
-  });
-  const format = `Ответ строго в JSON: {"summary": ["предложение", ...], "tasks": [{"title": "...", "owner": "имя или null", "due": "срок или null"}]}`;
+  return {
+    name: "OpenRouter",
+    apiKey: process.env.OPENROUTER_API_KEY,
+    keyVar: "OPENROUTER_API_KEY",
+    baseURL: "https://openrouter.ai/api/v1",
+    // Free router: picks one of OpenRouter's free models for each request.
+    model: process.env.OPENROUTER_MODEL || "openrouter/free",
+  };
+}
+
+/** OpenAI-compatible API in JSON mode, validated with Zod. */
+async function summarizeCompat(
+  transcript: string,
+  provider: "deepseek" | "openrouter",
+): Promise<MeetingSummary> {
+  const cfg = compatConfig(provider);
+  if (!cfg.apiKey) {
+    throw new SummaryError("NOT_CONFIGURED", `${cfg.keyVar} is not set`);
+  }
+  const client = new OpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL, timeout: 90_000 });
+  const format = `Ответ строго в JSON без пояснений: {"summary": ["предложение", ...], "tasks": [{"title": "...", "owner": "имя или null", "due": "срок или null"}]}`;
   try {
     const completion = await client.chat.completions.create({
-      model: process.env.DEEPSEEK_MODEL || "deepseek-chat",
+      model: cfg.model,
       response_format: { type: "json_object" },
       messages: [
         { role: "system", content: `${SYSTEM_PROMPT}\n\n${format}` },
@@ -82,17 +113,17 @@ async function summarizeWithDeepSeek(transcript: string): Promise<MeetingSummary
       ],
     });
     const raw = completion.choices[0]?.message?.content ?? "";
-    const parsed = SummarySchema.safeParse(JSON.parse(raw));
+    const parsed = SummarySchema.safeParse(extractJson(raw));
     if (!parsed.success) throw new SummaryError("BAD_OUTPUT", parsed.error.message);
     return parsed.data;
   } catch (err) {
     if (err instanceof SummaryError) throw err;
     if (err instanceof SyntaxError) throw new SummaryError("BAD_OUTPUT", "Model returned invalid JSON");
     if (err instanceof OpenAI.AuthenticationError) {
-      throw new SummaryError("NOT_CONFIGURED", "DeepSeek key rejected");
+      throw new SummaryError("NOT_CONFIGURED", `${cfg.name} key rejected`);
     }
     if (err instanceof OpenAI.RateLimitError) {
-      throw new SummaryError("RATE_LIMITED", "DeepSeek rate limit");
+      throw new SummaryError("RATE_LIMITED", `${cfg.name} rate limit`);
     }
     throw new SummaryError("MODEL_ERROR", String(err));
   }
@@ -103,7 +134,7 @@ export async function summarize(transcript: string): Promise<MeetingSummary> {
   const provider = pickProvider();
   return provider === "anthropic"
     ? summarizeWithClaude(transcript)
-    : summarizeWithDeepSeek(transcript);
+    : summarizeCompat(transcript, provider);
 }
 
 /** Offline mode for local UI work and tests (MOCK_LLM=1). Not used in production. */
